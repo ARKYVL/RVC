@@ -243,7 +243,7 @@ const pollCandidatesViaApi = (iceQueue, roomId, collectionName, onRemoteEnd) => 
 
 const shareCandidatesDirect = (pc, roomRef, name, isStopped) => {
   pc.onicecandidate = (event) => {
-    if (!event.candidate || isStopped()) return;
+    if (!event.candidate || !event.candidate.candidate || isStopped()) return;
     addDoc(collection(roomRef, name), event.candidate.toJSON()).catch(() => {});
   };
 };
@@ -277,12 +277,13 @@ const watchRoomEndDirect = (roomRef, mySessionId, onRemoteEnd) =>
 
 export const leaveRoom = async (roomId, sessionId, { keepalive = false } = {}) => {
   if (!roomId) return;
+  const safeSessionId = typeof sessionId === 'string' && sessionId.length >= 8 ? sessionId : getSessionId();
   if (isApiMode) {
     try {
       await apiRequest('/leaveRoom', {
         method: 'POST',
         keepalive,
-        body: { roomId, sessionId },
+        body: { roomId, sessionId: safeSessionId },
       });
     } catch {
       // Best-effort cleanup.
@@ -296,7 +297,7 @@ export const leaveRoom = async (roomId, sessionId, { keepalive = false } = {}) =
     await updateDoc(doc(db, 'rooms', roomId), {
       status: 'ended',
       endedAt: serverTimestamp(),
-      endedBy: sessionId,
+      endedBy: safeSessionId,
     }).catch(() => {});
   } catch {
     // Room may already be ended or deleted.
@@ -317,7 +318,7 @@ export const createRoom = async (pc, { sessionId, onRemoteEnd } = {}) => {
     let stopCandidatePoll = () => {};
 
     pc.onicecandidate = (event) => {
-      if (event.candidate && !stopped) buffer.send(event.candidate.toJSON());
+      if (event.candidate?.candidate && !stopped) buffer.send(event.candidate.toJSON());
     };
 
     await pc.setLocalDescription();
@@ -393,11 +394,15 @@ export const createRoom = async (pc, { sessionId, onRemoteEnd } = {}) => {
 
     if (data.answer && !answerHandled && pc.signalingState !== 'closed') {
       answerHandled = true;
-      await pc.setRemoteDescription(data.answer);
-      iceQueue.flush();
-      if (!stopped) {
-        listeners.push(listenForCandidatesDirect(iceQueue, roomRef, 'calleeCandidates'));
+      try {
+        await pc.setRemoteDescription(data.answer);
+      } catch (err) {
+        if (!stopped) onRemoteEnd?.(err?.message || 'Failed to finalize connection');
+        return;
       }
+      if (stopped || pc.signalingState === 'closed') return;
+      iceQueue.flush();
+      listeners.push(listenForCandidatesDirect(iceQueue, roomRef, 'calleeCandidates'));
     }
   });
   listeners.push(stopRoomWatch);
@@ -428,7 +433,7 @@ export const joinRoom = async (pc, roomId, { sessionId, onRemoteEnd } = {}) => {
     let stopped = false;
 
     pc.onicecandidate = (event) => {
-      if (event.candidate && !stopped) buffer.send(event.candidate.toJSON());
+      if (event.candidate?.candidate && !stopped) buffer.send(event.candidate.toJSON());
     };
 
     await pc.setRemoteDescription(room.offer);
@@ -567,7 +572,7 @@ const startRandomMatchApi = async ({
     candidateBuffer = createCandidateBuffer(roomId, 'callee');
 
     pc.onicecandidate = (event) => {
-      if (event.candidate && !stopped) candidateBuffer.send(event.candidate.toJSON());
+      if (event.candidate?.candidate && !stopped) candidateBuffer.send(event.candidate.toJSON());
     };
 
     await pc.setRemoteDescription(offer);
@@ -595,7 +600,7 @@ const startRandomMatchApi = async ({
   currentPc = initialPc;
   candidateBuffer = createCandidateBuffer(null, 'caller');
   initialPc.onicecandidate = (event) => {
-    if (event.candidate && !stopped) candidateBuffer.send(event.candidate.toJSON());
+    if (event.candidate?.candidate && !stopped) candidateBuffer.send(event.candidate.toJSON());
   };
 
   await initialPc.setLocalDescription();
@@ -667,14 +672,13 @@ const startRandomMatchApi = async ({
         if (res.answer && !answerHandled) {
           answerHandled = true;
           stopTimers();
-          if (currentPc?.signalingState !== 'closed') {
+          if (currentPc && currentPc.signalingState !== 'closed') {
             await currentPc.setRemoteDescription(res.answer);
+            if (stopped || currentPc.signalingState === 'closed') return;
             iceQueue.flush();
-            if (!stopped) {
-              stopCandidatePoll = pollCandidatesViaApi(iceQueue, activeRoomId, 'calleeCandidates', (msg) => {
-                if (!stopped) onRemoteEnd?.(msg);
-              });
-            }
+            stopCandidatePoll = pollCandidatesViaApi(iceQueue, activeRoomId, 'calleeCandidates', (msg) => {
+              if (!stopped) onRemoteEnd?.(msg);
+            });
           }
         }
       } catch (err) {
@@ -852,31 +856,39 @@ const startRandomMatchDirect = async ({
 
   onStatus?.('searching');
 
+  const emptyHandle = () => ({ getRoomId: () => null, stop: () => {} });
+  const activeHandle = () => ({
+    getRoomId: () => activeRoomId,
+    stop: (notifyRemote = true) => {
+      if (stopped) return;
+      stopped = true;
+      cleanupListeners();
+      if (notifyRemote && activeRoomId) leaveRoom(activeRoomId, sessionId);
+    },
+  });
+
   // Step 1: Look for an already-waiting peer BEFORE creating an offer.
   const candidates = await fetchEligibleTickets();
+  let initialClaim = null;
   for (const ticket of candidates) {
-    if (stopped) return { getRoomId: () => null, stop: () => {} };
+    if (stopped) return emptyHandle();
     try {
       const claim = await claimTicket(ticket, null);
       if (claim) {
-        switchingOrMatched = true;
-        await finalizeCallee(claim);
-        return {
-          getRoomId: () => activeRoomId,
-          stop: (notifyRemote = true) => {
-            if (stopped) return;
-            stopped = true;
-            cleanupListeners();
-            if (notifyRemote && activeRoomId) leaveRoom(activeRoomId, sessionId);
-          },
-        };
+        initialClaim = claim;
+        break;
       }
     } catch (err) {
       console.warn('Claim retry:', err.message);
     }
   }
 
-  if (stopped) return { getRoomId: () => null, stop: () => {} };
+  if (stopped) return emptyHandle();
+  if (initialClaim) {
+    switchingOrMatched = true;
+    await finalizeCallee(initialClaim);
+    return activeHandle();
+  }
 
   // Step 2: Nobody eligible was waiting — create a room and join the queue.
   const pc = createPc(true);
@@ -889,7 +901,7 @@ const startRandomMatchDirect = async ({
 
   shareCandidatesDirect(pc, roomRef, 'callerCandidates', () => stopped || switchingOrMatched);
   await pc.setLocalDescription();
-  if (stopped) return { getRoomId: () => null, stop: () => {} };
+  if (stopped) return emptyHandle();
 
   await setDoc(roomRef, {
     offer: toPlain(pc.localDescription),
@@ -901,7 +913,7 @@ const startRandomMatchDirect = async ({
 
   if (stopped) {
     leaveRoom(activeRoomId, sessionId);
-    return { getRoomId: () => null, stop: () => {} };
+    return emptyHandle();
   }
 
   await setDoc(ticketRef, {
@@ -961,11 +973,18 @@ const startRandomMatchDirect = async ({
             clearTimeout(answerTimeout);
             answerTimeout = null;
           }
-          await pc.setRemoteDescription(data.answer);
-          iceQueue.flush();
-          if (!stopped) {
-            listeners.push(listenForCandidatesDirect(iceQueue, roomRef, 'calleeCandidates'));
+          try {
+            await pc.setRemoteDescription(data.answer);
+          } catch (err) {
+            if (!stopped) {
+              cleanupListeners();
+              onRemoteEnd?.(err?.message || 'Failed to finalize connection');
+            }
+            return;
           }
+          if (stopped || pc.signalingState === 'closed') return;
+          iceQueue.flush();
+          listeners.push(listenForCandidatesDirect(iceQueue, roomRef, 'calleeCandidates'));
         }
       },
       (err) => console.warn('Room watch error:', err.message)
@@ -1040,15 +1059,7 @@ const startRandomMatchDirect = async ({
     )
   );
 
-  return {
-    getRoomId: () => activeRoomId,
-    stop: (notifyRemote = true) => {
-      if (stopped) return;
-      stopped = true;
-      cleanupListeners();
-      if (notifyRemote && activeRoomId) leaveRoom(activeRoomId, sessionId);
-    },
-  };
+  return activeHandle();
 };
 
 export const startRandomMatch = (options) =>

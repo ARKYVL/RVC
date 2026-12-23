@@ -9,7 +9,7 @@ One-to-one peer-to-peer video calls with **random matchmaking**, **private room 
   * Transactional claiming prevents double-matching, deterministic ID tie-breaking resolves simultaneous clicks, heartbeats keep active peers fresh, and stale tickets (>90s) are skipped and cleaned up.
   * Per-tab `sessionId` stored in `sessionStorage` so two tabs in the same browser can match each other during local testing.
   * Temporary partner avoidance (8s) when hitting **Next** so you rotate to someone else when more peers are online.
-* **Minimal black & brown UI (`client/src/App.css`, `client/src/App.js`, `client/src/icons.js`)**
+* **Minimal black & brown UI (`client/src/App.css`, `client/src/App.jsx`, `client/src/icons.jsx`)**
   * Obsidian matte background (`#0c0a09`), espresso cards (`#14100d` / `#1b1511`), warm leather/bronze accent (`#a47551`), inline SVG icons (zero extra icon dependencies), and system fonts (CSP-safe).
   * **Stage** (full remote + clickable corner PiP self-view with swap) and **Split** (50/50 side-by-side) layouts.
 * **Essential call tweaks**
@@ -58,9 +58,10 @@ Open `http://localhost:3000` in two tabs. Stay in **Random** mode and click **St
 ## Deploy on Vercel
 
 1. Push the `Chat` folder to Git (keep `.env` ignored).
-2. In Vercel, set **Root Directory** to `client` (or `Chat/client` if the outer folder is committed).
-3. Confirm **Framework Preset:** `Create React App`, **Build Command:** `npm run build`, **Output Directory:** `build`.
-4. Add your `REACT_APP_*` environment variables in Vercel (leave `REACT_APP_APPCHECK_DEBUG_TOKEN` unset in production). `client/vercel.json` handles SPA routing and security headers automatically.
-5. Add your `https://your-app.vercel.app` URL to Firebase **Authorized domains**, Google Cloud **API key HTTP referrers**, reCAPTCHA domains (if enabled), and `functions/.env` `ALLOWED_ORIGINS` (if using API mode).
+2. If updating an existing repo, delete any old `src/App.js`, `src/icons.js`, and `src/index.js` files so only the `.jsx` versions remain (Create React App resolves `.js` before `.jsx`).
+3. In Vercel, set **Root Directory** to `client` (or `Chat/client` if the outer folder is committed).
+4. Confirm **Framework Preset:** `Create React App`, **Build Command:** `npm run build`, **Output Directory:** `build`.
+5. Add your `REACT_APP_*` environment variables in Vercel (leave `REACT_APP_APPCHECK_DEBUG_TOKEN` unset in production). `client/vercel.json` handles SPA routing and security headers automatically.
+6. Add your `https://your-app.vercel.app` URL to Firebase **Authorized domains**, Google Cloud **API key HTTP referrers**, reCAPTCHA domains (if enabled), and `functions/.env` `ALLOWED_ORIGINS` (if using API mode).
 
 *Note before wide public launch:* add a TURN server (`REACT_APP_ICE_SERVERS_JSON`) for users on strict NATs/mobile data, configure a Firestore TTL policy on `rooms.createdAt` to auto-expire old rooms, and consider abuse reporting/moderation if opening random calls to the public.

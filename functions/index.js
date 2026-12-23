@@ -35,7 +35,7 @@ const isOriginAllowed = (origin, allowedOrigins) =>
 
 const applyCors = (req, res, allowedMethods) => {
   const allowedOrigins = getAllowedOrigins();
-  const origin = req.headers.origin;
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
   const requireOrigin = process.env.REQUIRE_ORIGIN === 'true';
 
   res.set('Vary', 'Origin');
