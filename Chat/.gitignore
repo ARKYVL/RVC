@@ -1,8 +1,0 @@
-node_modules
-build
-.env
-.env.local
-functions/node_modules
-functions/.env
-functions/.env.local
-firebase-debug.log
