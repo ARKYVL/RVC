@@ -1,0 +1,123 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Protects direct client-to-Firestore signaling (requires Anonymous Auth).
+    // If you run exclusively in CORS-protected Cloud Functions API mode, lock all
+    // client access down to `allow read, write: if false;` (Admin SDK bypasses rules).
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidSessionId(val) {
+      return val is string
+        && val.size() >= 8
+        && val.size() <= 128;
+    }
+
+    function isValidSdp(data, expectedType) {
+      return data is map
+        && data.keys().hasAll(['type', 'sdp'])
+        && data.keys().hasOnly(['type', 'sdp'])
+        && data.type == expectedType
+        && data.sdp is string
+        && data.sdp.size() > 0
+        && data.sdp.size() <= 200000;
+    }
+
+    function isValidCandidate(data) {
+      return data is map
+        && data.candidate is string
+        && data.candidate.size() > 0
+        && data.candidate.size() <= 4096;
+    }
+
+    function isValidRoomCreate() {
+      let data = request.resource.data;
+      return data.keys().hasAll(['offer', 'mode', 'status', 'callerSessionId', 'createdAt'])
+        && data.keys().hasOnly(['offer', 'mode', 'status', 'callerSessionId', 'createdAt'])
+        && isValidSdp(data.offer, 'offer')
+        && data.mode in ['direct', 'random']
+        && data.status == 'waiting'
+        && isValidSessionId(data.callerSessionId)
+        && data.createdAt == request.time;
+    }
+
+    function isClaimOnly() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      return resource.data.status == 'waiting'
+        && request.resource.data.status == 'matched'
+        && affected.hasOnly(['status', 'calleeSessionId', 'matchedAt'])
+        && isValidSessionId(request.resource.data.calleeSessionId)
+        && request.resource.data.matchedAt == request.time;
+    }
+
+    function isDirectJoin() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      return resource.data.status == 'waiting'
+        && request.resource.data.status == 'matched'
+        && !('answer' in resource.data)
+        && affected.hasOnly(['status', 'calleeSessionId', 'matchedAt', 'answer', 'answeredAt'])
+        && isValidSessionId(request.resource.data.calleeSessionId)
+        && request.resource.data.matchedAt == request.time
+        && isValidSdp(request.resource.data.answer, 'answer')
+        && request.resource.data.answeredAt == request.time;
+    }
+
+    function isAnswerOnly() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      return resource.data.status == 'matched'
+        && !('answer' in resource.data)
+        && affected.hasOnly(['answer', 'answeredAt'])
+        && isValidSdp(request.resource.data.answer, 'answer')
+        && request.resource.data.answeredAt == request.time;
+    }
+
+    function isEndRoom() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      return resource.data.status in ['waiting', 'matched']
+        && request.resource.data.status == 'ended'
+        && affected.hasOnly(['status', 'endedAt', 'endedBy'])
+        && isValidSessionId(request.resource.data.endedBy)
+        && request.resource.data.endedAt == request.time;
+    }
+
+    // Private room IDs remain un-listable; only randomQueue can be listed (capped at 25).
+    match /rooms/{roomId} {
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create: if isSignedIn() && isValidRoomCreate();
+      allow update: if isSignedIn() && (isClaimOnly() || isDirectJoin() || isAnswerOnly() || isEndRoom());
+      allow delete: if false;
+
+      match /callerCandidates/{candidateId} {
+        allow read: if isSignedIn();
+        allow create: if isSignedIn() && isValidCandidate(request.resource.data);
+        allow update, delete: if false;
+      }
+
+      match /calleeCandidates/{candidateId} {
+        allow read: if isSignedIn();
+        allow create: if isSignedIn() && isValidCandidate(request.resource.data);
+        allow update, delete: if false;
+      }
+    }
+
+    match /randomQueue/{roomId} {
+      allow get: if isSignedIn();
+      allow list: if isSignedIn() && request.query.limit <= 25;
+      allow create: if isSignedIn()
+        && request.resource.data.keys().hasAll(['roomId', 'sessionId', 'ownerUid', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['roomId', 'sessionId', 'ownerUid', 'createdAt'])
+        && request.resource.data.roomId == roomId
+        && isValidSessionId(request.resource.data.sessionId)
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+      allow update: if isSignedIn()
+        && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['createdAt'])
+        && request.resource.data.createdAt == request.time;
+      allow delete: if isSignedIn();
+    }
+  }
+}
